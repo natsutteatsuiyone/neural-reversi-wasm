@@ -1,0 +1,206 @@
+//! Move generation, evaluation, and ordering for Reversi positions.
+//!
+//! Reference: <https://github.com/abulmo/edax-reversi/blob/14f048c05ddfa385b6bf954a9c2905bbe677e9d3/src/move.c>
+
+mod iterator;
+mod move_array;
+mod ordering;
+
+use std::mem::MaybeUninit;
+use std::ops::Index;
+use std::slice;
+
+use crate::bitboard::Bitboard;
+use crate::board::Board;
+use crate::flip;
+use crate::legal_moves::LegalMoves;
+use crate::square::Square;
+
+use move_array::MoveArray;
+#[cfg(test)]
+pub(crate) use ordering::legal_moves_pair;
+pub(crate) use ordering::{evaluate_moves, evaluate_moves_fast};
+
+/// A single move.
+///
+/// Field order is chosen to keep each entry 16 bytes in the inline move buffer.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Move {
+    /// Bitboard representing all opponent discs flipped by this move.
+    pub flipped: Bitboard,
+    /// Evaluation score for move ordering (higher = better).
+    pub value: i32,
+    /// The square where the disc is placed.
+    pub sq: Square,
+}
+
+impl Move {
+    /// Creates a new move with the specified square and flipped discs.
+    #[inline]
+    pub fn new(sq: Square, flipped: Bitboard) -> Move {
+        debug_assert!(!flipped.is_empty(), "Move must flip at least one disc");
+
+        Move {
+            flipped,
+            value: 0,
+            sq,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Move>() == 16);
+
+/// Container for all legal moves in a position with evaluation and ordering capabilities.
+#[derive(Clone, Debug)]
+pub struct MoveList {
+    moves: MoveArray,
+    wipeout_move: Option<Square>,
+}
+
+impl Index<usize> for MoveList {
+    type Output = Move;
+
+    #[inline(always)]
+    fn index(&self, index: usize) -> &Move {
+        &self.moves.as_slice()[index]
+    }
+}
+
+impl MoveList {
+    /// Generates all legal moves for the current player.
+    #[inline]
+    pub fn new(board: &Board) -> MoveList {
+        Self::with_moves(board, board.legal_moves())
+    }
+
+    /// Creates a [`MoveList`] from `moves`, legal moves of `board`.
+    #[inline(always)]
+    pub fn with_moves(board: &Board, moves: LegalMoves) -> MoveList {
+        let mut result: MaybeUninit<MoveList> = MaybeUninit::uninit();
+        // SAFETY: `fill_in_place` writes `len`, `wipeout_move`, and the
+        // first `len` slots of `data` on every path.
+        unsafe {
+            Self::fill_in_place::<false>(board, moves, result.as_mut_ptr());
+            result.assume_init()
+        }
+    }
+
+    /// Writes a fully initialized [`MoveList`] into `out`.
+    ///
+    /// # Safety
+    /// `out` must be valid for writes of a [`MoveList`], and `moves` must
+    /// not be empty when `SKIP_EMPTY` is true.
+    #[inline(never)]
+    unsafe fn fill_in_place<const SKIP_EMPTY: bool>(
+        board: &Board,
+        moves: LegalMoves,
+        out: *mut MoveList,
+    ) {
+        let moves_array_ptr = unsafe { &raw mut (*out).moves };
+        let data_ptr = unsafe { MoveArray::data_ptr_from(moves_array_ptr) };
+        let len_ptr = unsafe { MoveArray::len_ptr_from(moves_array_ptr) };
+        let wipeout_ptr = unsafe { &raw mut (*out).wipeout_move };
+
+        let opponent = board.opponent();
+        let mut bb = moves.bits();
+
+        if !SKIP_EMPTY && bb == 0 {
+            unsafe {
+                len_ptr.write(0);
+                wipeout_ptr.write(None);
+            }
+            return;
+        }
+
+        if bb & (bb - 1) == 0 {
+            let x = bb.trailing_zeros() as u8;
+            // SAFETY: `x` is a bit position of a legal-move bitboard (0..=63).
+            let sq = unsafe { Square::from_u8_unchecked(x) };
+            let flipped = flip::flip(sq, board.player(), opponent);
+            unsafe {
+                data_ptr.write(Move::new(sq, flipped));
+                len_ptr.write(1);
+                wipeout_ptr.write(if flipped == opponent { Some(sq) } else { None });
+            }
+            return;
+        }
+        debug_assert!(bb.count_ones() >= 2);
+
+        let mut wipeout_move = None;
+        let mut len = 0usize;
+        let player = board.player();
+
+        while bb != 0 {
+            let x = bb.trailing_zeros() as u8;
+            bb &= bb - 1;
+            // SAFETY: `x` is a bit position from a legal-move bitboard (0..=63).
+            let sq = unsafe { Square::from_u8_unchecked(x) };
+            let flipped = flip::flip(sq, player, opponent);
+            debug_assert!(len < LegalMoves::MAX_COUNT);
+            // SAFETY: `moves` holds at most `LegalMoves::MAX_COUNT` squares.
+            unsafe { data_ptr.add(len).write(Move::new(sq, flipped)) };
+            len += 1;
+            if flipped == opponent {
+                wipeout_move = Some(sq);
+            }
+        }
+
+        unsafe {
+            len_ptr.write(len);
+            wipeout_ptr.write(wipeout_move);
+        }
+    }
+
+    /// Returns the wipeout move square if one exists.
+    #[inline(always)]
+    pub fn wipeout_move(&self) -> Option<Square> {
+        self.wipeout_move
+    }
+
+    /// Returns the number of moves in the list.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.moves.len()
+    }
+
+    /// Returns the first move in the list, if any.
+    #[inline]
+    pub fn first(&self) -> Option<&Move> {
+        if self.moves.is_empty() {
+            None
+        } else {
+            // SAFETY: list is non-empty.
+            Some(unsafe { self.moves.get_unchecked_ref(0) })
+        }
+    }
+
+    /// Returns an iterator over all moves in the list.
+    #[inline]
+    pub fn iter(&self) -> slice::Iter<'_, Move> {
+        self.moves.iter()
+    }
+
+    /// Returns a mutable iterator over all moves in the list.
+    #[inline]
+    pub fn iter_mut(&mut self) -> slice::IterMut<'_, Move> {
+        self.moves.iter_mut()
+    }
+
+    /// Sorts all moves in descending order of their evaluation values.
+    #[inline]
+    pub fn sort(&mut self) {
+        self.moves.sort_by_key_desc(|mv| mv.value);
+    }
+
+    /// Retains only moves satisfying the predicate, rebuilding the cached wipeout move.
+    pub fn retain(&mut self, board: &Board, mut f: impl FnMut(&Move) -> bool) {
+        self.moves.retain(|mv| f(mv));
+
+        self.wipeout_move = self
+            .moves
+            .iter()
+            .find(|mv| mv.flipped == board.opponent())
+            .map(|mv| mv.sq);
+    }
+}

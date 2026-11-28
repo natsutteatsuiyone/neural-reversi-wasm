@@ -1,0 +1,91 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang
+
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+          rustup target add wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Download weights
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=natsutteatsuiyone/neural-reversi-weights
+          names=$(grep -ohE 'eval_wasm-[0-9a-f]{8}\.zst' src/eval.rs | sort -u)
+          for name in $names; do
+            tags=$(gh api --paginate "repos/$repo/releases" \
+              --jq ".[] | select(any(.assets[]; .name == \"$name\")) | .tag_name")
+            tag=${tags%%$'\n'*}
+            if [[ -z "$tag" ]]; then
+              echo "::error::$name is not in any release of $repo"
+              exit 1
+            fi
+            gh release download "$tag" -R "$repo" -p "$name" --clobber
+          done
+
+      - name: Rust formatting and clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Rust host tests
+        run: cargo test --locked
+
+      - name: Install wasm-pack
+        run: command -v wasm-pack || cargo install wasm-pack --locked
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Lint and format check
+        run: |
+          bun run lint
+          bun run fmt:check
+
+      - name: Test wasm kernels
+        run: bun run test:wasm
+
+      - name: Build wasm packages
+        run: bun run build:wasm:dev
+
+      - name: Install Chromium
+        run: bunx playwright install --with-deps chromium
+
+      - name: Run browser tests
+        run: bun run test:e2e
